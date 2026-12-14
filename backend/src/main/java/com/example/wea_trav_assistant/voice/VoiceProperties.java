@@ -14,6 +14,8 @@ public class VoiceProperties {
 
     /** mock | dashscope */
     private String provider = "mock";
+    /** DashScope API Key（真实 ASR/TTS 时必填），与 Agent 共用 DASHSCOPE_API_KEY */
+    private String apiKey = "";
     /** 上传大小上限（字节），默认 5MB */
     private long maxAudioBytes = 5 * 1024 * 1024L;
     /** 是否强制校验 WAV 头，测试可关 */
@@ -23,6 +25,8 @@ public class VoiceProperties {
 
     public String getProvider() { return provider; }
     public void setProvider(String provider) { this.provider = provider; }
+    public String getApiKey() { return apiKey; }
+    public void setApiKey(String apiKey) { this.apiKey = apiKey; }
     public long getMaxAudioBytes() { return maxAudioBytes; }
     public void setMaxAudioBytes(long maxAudioBytes) { this.maxAudioBytes = maxAudioBytes; }
     public boolean isStrictWavCheck() { return strictWavCheck; }
