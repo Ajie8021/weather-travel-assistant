@@ -18,10 +18,10 @@ public class VoiceProperties {
     private String apiKey = "";
     /** DashScope 实时语音识别模型 */
     private String asrModel = "paraformer-realtime-v2";
-    /** DashScope 语音合成模型 */
-    private String ttsModel = "cosyvoice-v1";
+    /** DashScope 语音合成模型（注意：音色需与模型配套，cosyvoice-v2 用 *_v2 音色） */
+    private String ttsModel = "cosyvoice-v2";
     /** CosyVoice 音色 ID */
-    private String ttsVoice = "longxiaochun";
+    private String ttsVoice = "longxiaochun_v2";
     /** 上传大小上限（字节），默认 5MB */
     private long maxAudioBytes = 5 * 1024 * 1024L;
     /** 是否强制校验 WAV 头，测试可关 */
