@@ -1,6 +1,6 @@
 package com.example.wea_trav_assistant.voice;
 
-/** 最小 WAV 工具：生成/解析 44 字节 PCM WAV 头。 */
+/** 最小 WAV 工具：生成/解析 44 字节 PCM WAV 头，并从 WAV 提取 PCM 数据。 */
 public final class WavUtils {
 
     private WavUtils() {}
@@ -30,6 +30,35 @@ public final class WavUtils {
         return wav;
     }
 
+    /**
+     * 从标准 WAV 中提取 PCM 数据（跳过文件头与非 data 块），供 DashScope ASR 使用。
+     * 兼容带扩展块的 WAV 与固定 44 字节头的 WAV。
+     */
+    public static byte[] readPcm(byte[] wav) {
+        if (wav == null || wav.length <= 44) {
+            return new byte[0];
+        }
+        int offset = 12; // 跳过 RIFF(4) + 文件大小(4) + WAVE(4)
+        while (offset + 8 <= wav.length) {
+            String chunkId = new String(wav, offset, 4, java.nio.charset.StandardCharsets.US_ASCII);
+            int chunkSize = readIntLE(wav, offset + 4);
+            if ("data".equals(chunkId)) {
+                int dataOffset = offset + 8;
+                int length = Math.max(0, Math.min(chunkSize, wav.length - dataOffset));
+                byte[] pcm = new byte[length];
+                if (length > 0) {
+                    System.arraycopy(wav, dataOffset, pcm, 0, length);
+                }
+                return pcm;
+            }
+            offset += 8 + chunkSize + (chunkSize & 1); // 块按 2 字节对齐
+        }
+        // 兜底：固定 44 字节头
+        byte[] pcm = new byte[wav.length - 44];
+        System.arraycopy(wav, 44, pcm, 0, pcm.length);
+        return pcm;
+    }
+
     private static void writeAscii(byte[] b, int off, String s) {
         for (int i = 0; i < s.length(); i++) b[off + i] = (byte) s.charAt(i);
     }
@@ -38,5 +67,9 @@ public final class WavUtils {
     }
     private static void writeShortLE(byte[] b, int off, int v) {
         b[off] = (byte) v; b[off+1] = (byte)(v>>>8);
+    }
+    private static int readIntLE(byte[] b, int off) {
+        return (b[off] & 0xFF) | ((b[off+1] & 0xFF) << 8)
+                | ((b[off+2] & 0xFF) << 16) | ((b[off+3] & 0xFF) << 24);
     }
 }
