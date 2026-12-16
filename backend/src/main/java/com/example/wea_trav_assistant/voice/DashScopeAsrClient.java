@@ -1,5 +1,7 @@
 package com.example.wea_trav_assistant.voice;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 import tools.jackson.databind.JsonNode;
@@ -31,6 +33,8 @@ import java.util.concurrent.atomic.AtomicReference;
 @ConditionalOnProperty(name = "voice.provider", havingValue = "dashscope")
 public class DashScopeAsrClient implements AsrClient {
 
+    private static final Logger log = LoggerFactory.getLogger(DashScopeAsrClient.class);
+
     /** DashScope 实时语音识别 WebSocket 网关（通用旧域名，无需 WorkspaceId） */
     private static final String ASR_WS_URL = "wss://dashscope.aliyuncs.com/api-ws/v1/inference";
     /** 每帧约 100ms：16kHz × 2 字节 × 0.1s */
@@ -51,8 +55,15 @@ public class DashScopeAsrClient implements AsrClient {
         }
         String apiKey = resolveApiKey();
         byte[] pcm = WavUtils.readPcm(wav);
+        if (pcm.length == 0) {
+            throw new AsrException("音频无有效 PCM 数据（WAV 的 data 块为空），请检查录音内容");
+        }
+        if (isSilent(pcm)) {
+            log.warn("DashScope ASR 警告：音频疑似静音（峰值幅度极低），服务器可能返回 Empty audio / 无有效语音");
+        }
         List<byte[]> frames = chunkPcm(pcm, FRAME_BYTES);
         String taskId = UUID.randomUUID().toString();
+        log.info("DashScope ASR 开始：wav={} 字节, pcm={} 字节, 帧数={}", wav.length, pcm.length, frames.size());
 
         HttpClient httpClient = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(10))
@@ -83,6 +94,7 @@ public class DashScopeAsrClient implements AsrClient {
                 if (last) {
                     String message = buffer.toString();
                     buffer.setLength(0);
+                    log.debug("DashScope ASR 收到消息：{}", message);
                     try {
                         handleMessage(webSocket, message, frames, taskId, resultText, failure, done);
                     } catch (Exception e) {
@@ -140,6 +152,7 @@ public class DashScopeAsrClient implements AsrClient {
         if (text == null || text.isBlank()) {
             throw new AsrException("DashScope ASR 未识别到文本");
         }
+        log.info("DashScope ASR 识别完成：{}", text);
         return text.trim();
     }
 
@@ -147,34 +160,65 @@ public class DashScopeAsrClient implements AsrClient {
                                AtomicReference<String> resultText, AtomicReference<String> failure,
                                CountDownLatch done) throws Exception {
         JsonNode root = mapper.readTree(message);
-        String event = root.path("header").path("event").asText("");
+        JsonNode header = root.path("header");
+        String event = header.path("event").asText("");
         JsonNode output = root.path("payload").path("output");
 
         switch (event) {
             case "task-started" -> {
-                for (byte[] frame : frames) {
-                    webSocket.sendBinary(ByteBuffer.wrap(frame), true);
-                }
-                webSocket.sendText(finishTaskJson(taskId), true);
+                log.info("DashScope ASR 收到 task-started，开始发送 {} 帧音频", frames.size());
+                // 在独立线程里按 ~100ms/帧 的节奏发送，模拟实时流：
+                // 瞬间灌入整段音频会让实时识别引擎处理异常（表现为一直不返回结果）。
+                Thread sender = new Thread(() -> {
+                    try {
+                        for (int i = 0; i < frames.size(); i++) {
+                            webSocket.sendBinary(ByteBuffer.wrap(frames.get(i)), true);
+                            if (i < frames.size() - 1) {
+                                Thread.sleep(100);
+                            }
+                        }
+                        webSocket.sendText(finishTaskJson(taskId), true);
+                        log.info("DashScope ASR 已发送全部音频并发出 finish-task");
+                    } catch (Exception e) {
+                        failure.compareAndSet(null, "发送音频失败：" + e.getMessage());
+                        done.countDown();
+                    }
+                });
+                sender.setDaemon(true);
+                sender.start();
             }
             case "result-generated", "task-finished" -> {
                 String text = extractText(output);
                 if (text != null && !text.isBlank()) {
                     resultText.set(text);
+                    log.info("DashScope ASR 识别到文本：{}", text);
                 }
                 if ("task-finished".equals(event)) {
+                    log.info("DashScope ASR 收到 task-finished");
                     done.countDown();
                 }
             }
             case "task-failed" -> {
-                String code = root.path("payload").path("code").asText("");
-                String msg = root.path("payload").path("message").asText("");
+                // 官方协议：任务失败的错误码/原因在 header.error_code 与 header.error_message
+                String code = textOrEmpty(header.path("error_code"));
+                String msg = textOrEmpty(header.path("error_message"));
+                if (msg.isBlank()) {
+                    msg = textOrEmpty(header.path("message"));
+                }
+                if (msg.isBlank()) {
+                    msg = textOrEmpty(root.path("payload").path("message"));
+                }
+                if (msg.isBlank() && code.isBlank()) {
+                    msg = message;
+                }
+                log.warn("DashScope ASR task-failed: code={}, message={}, raw={}", code, msg, message);
                 failure.set("识别任务失败" + (code.isBlank() ? "" : "（" + code + "）")
                         + (msg.isBlank() ? "" : "：" + msg));
                 done.countDown();
             }
             default -> {
-                // 其它事件（如 task-started 的重复通知）忽略
+                // 其它事件（如中间结果、心跳等）忽略，但记录下来便于排查
+                log.info("DashScope ASR 收到未处理事件：event={}", event);
             }
         }
     }
@@ -194,15 +238,32 @@ public class DashScopeAsrClient implements AsrClient {
                 "task", "asr",
                 "function", "recognition",
                 "model", props.getAsrModel(),
-                "parameters", Map.of("format", "pcm", "sample_rate", 16000),
+                "parameters", Map.of(
+                        "format", "pcm",
+                        "sample_rate", 16000,
+                        "language_hints", List.of("zh")),
                 "input", Map.of());
         return mapper.writeValueAsString(Map.of("header", header, "payload", payload));
     }
 
     private String finishTaskJson(String taskId) throws Exception {
+        // 官方协议：finish-task 的 payload 必须是 {"input": {}}，缺少 input 会导致服务端不结束任务而一直等待
         return mapper.writeValueAsString(Map.of(
                 "header", Map.of("action", "finish-task", "task_id", taskId, "streaming", "duplex"),
-                "payload", Map.of()));
+                "payload", Map.of("input", Map.of())));
+    }
+
+    /** 粗略判断 PCM 是否静音：取前 2 秒样本，峰值低于 100/32768 视为静音。 */
+    private boolean isSilent(byte[] pcm) {
+        int max = 0;
+        int limit = Math.min(pcm.length, 64000); // 前 2 秒
+        for (int i = 0; i + 1 < limit; i += 2) {
+            int sample = (pcm[i] & 0xFF) | ((pcm[i + 1] & 0xFF) << 8);
+            if (sample > 32767) sample -= 65536; // 符号扩展
+            int abs = Math.abs(sample);
+            if (abs > max) max = abs;
+        }
+        return max < 100;
     }
 
     private List<byte[]> chunkPcm(byte[] pcm, int frameBytes) {
@@ -221,6 +282,11 @@ public class DashScopeAsrClient implements AsrClient {
             return null;
         }
         return node.asText();
+    }
+
+    private String textOrEmpty(JsonNode node) {
+        String text = textOrNull(node);
+        return text == null ? "" : text;
     }
 
     private String rootMessage(Exception e) {
