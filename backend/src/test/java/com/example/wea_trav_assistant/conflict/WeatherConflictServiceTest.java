@@ -7,8 +7,6 @@ import com.example.wea_trav_assistant.dto.WeatherData;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
-import java.time.LocalDate;
-import java.util.ArrayList;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -16,8 +14,11 @@ import static org.junit.jupiter.api.Assertions.*;
 /**
  * 冲突服务单元测试。
  * DTO 为 record，使用构造器创建；不依赖网络、不启动 Spring。
+ *
+ * <p>fixture 构造方法（weather / attraction / item / planWith）已上提到
+ * {@link ConflictTestFixtures}，供行程修改编排测试复用，保证两条测试链路同口径。
  */
-class WeatherConflictServiceTest {
+class WeatherConflictServiceTest extends ConflictTestFixtures {
 
     private WeatherConflictService service;
 
@@ -25,43 +26,6 @@ class WeatherConflictServiceTest {
     void setUp() {
         WeatherConflictProperties props = new WeatherConflictProperties();
         service = new WeatherConflictService(props);
-    }
-
-    // ---------- 构造工具 ----------
-
-    private WeatherData weather(Integer code, Double max, Double min,
-                                Integer rainProb, Double rain, Double wind) {
-        WeatherData w = new WeatherData();
-        w.setCity("广州");
-        w.setDate(LocalDate.of(2026, 11, 6));
-        w.setWeatherCode(code);
-        w.setMaxTemp(max);
-        w.setMinTemp(min);
-        w.setPrecipitationProbability(rainProb);
-        w.setPrecipitation(rain);
-        w.setWindSpeed(wind);
-        w.setSource("Open-Meteo");
-        return w;
-    }
-
-    private AttractionDTO attraction(String name, String category, String openingHours) {
-        return new AttractionDTO(
-                "poi-1", name, "地址", "广州", category,
-                113.0, 23.0, null, openingHours, "AMAP");
-    }
-
-    private ScheduleItemDTO item(String period, String activity,
-                                 AttractionDTO attraction, String start, String end) {
-        return new ScheduleItemDTO(period, start, end, attraction, activity);
-    }
-
-    private TravelPlanDTO planWith(ScheduleItemDTO... items) {
-        List<ScheduleItemDTO> schedule = new ArrayList<>();
-        for (ScheduleItemDTO i : items) schedule.add(i);
-        return new TravelPlanDTO(
-                "广州", "2026-11-06",
-                new ArrayList<>(), new ArrayList<>(),
-                schedule, null, new ArrayList<>());
     }
 
     // ---------- 用例 ----------
