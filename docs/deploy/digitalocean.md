@@ -101,10 +101,12 @@ App Platform 选 Dockerfile，Source Directory `backend`，HTTP Port `8080`，He
 | `SPRING_PROFILES_ACTIVE` | 在仓库     | 普通   | `prod`                                                       |
 | `JAVA_TOOL_OPTIONS`      | 在仓库     | 普通   | **设为 `-Djava.net.preferIPv4Stack=true`，避免 IPv6 导致 SSL 握手失败** |
 | `PORT`                   | 平台注入   | —      | 不需要手动配置                                               |
+|`DASHSCOPE_VOICE_API_KEY `|语音必须|Secret |百炼模型Key，调用模型处理语音ASR/TTS|
+|`VOICE_PROVIDER`|语音必须|普通|启用真实 ASR/TTS|
 
 > **重要说明（踩坑记录）：**
 >
-> 1. DigitalOcean 新加坡节点访问国内阿里云 (`dashscope.aliyuncs.com`) 极不稳定，经常报 `Connect timed out` 或 `SSLHandshakeException`。强烈建议将 `DASHSCOPE_BASE_URL` 切换至 DeepSeek 等海外可达的 OpenAI 兼容服务。
+> 1. DigitalOcean 新加坡节点访问国内阿里云 (`dashscope.aliyuncs.com`) 极不稳定，经常报 `Connect timed out` 或 `SSLHandshakeException`。于是 `DASHSCOPE_BASE_URL` 切换至 DeepSeek 等海外可达的 OpenAI 兼容服务。
 > 2. 语音模块目前的 `voice.provider` 是写死为 `mock` 的（在 `application.properties` 中），无需通过环境变量覆盖。
 
 ------
