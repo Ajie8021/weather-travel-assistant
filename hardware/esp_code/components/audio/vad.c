@@ -33,7 +33,7 @@ bool vad_detect(int16_t *pcm_frame)
     vad_state_t state = vad_process(
         vad_handle,
         pcm_frame,
-        SAMPLE_RATE_HZ,
+        VAD_SAMPLE_RATE,
         VAD_FRAME_LENGTH_MS
     );
 

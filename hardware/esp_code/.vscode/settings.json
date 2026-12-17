@@ -12,7 +12,7 @@
   "clangd.arguments": [
     "--background-index",
     "--query-driver=**",
-    "--compile-commands-dir=d:\\ESP32-S3\\1-project\\1-led\\build"
+    "--compile-commands-dir=d:\\software_engineer\\weather_agent\\weather-travel-assistant\\hardware\\esp_code\\build"
   ],
   "idf.flashType": "UART",
   "idf.port": "COM15"

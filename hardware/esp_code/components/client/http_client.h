@@ -21,4 +21,10 @@ esp_err_t ai_send_voice(
     voice_status_callback_t status_callback
 );
 
+// 获取服务器返回的 TTS 音频（WAV 格式，调用方负责校验/播放）
+uint8_t *voice_get_response_audio(size_t *size);
+
+// 释放上一次的音频数据
+void voice_free_response_audio(void);
+
 #endif

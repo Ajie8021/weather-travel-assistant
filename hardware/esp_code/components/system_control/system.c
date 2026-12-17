@@ -30,7 +30,7 @@ static SemaphoreHandle_t xSpeekSemphore = NULL;
 static char ai_reply[2048];
 static char display_text[2048];
 
-void system_init(void)
+bool system_init(void)
 {
      // 创建事件组
     event_group = xEventGroupCreate();
@@ -40,7 +40,7 @@ void system_init(void)
     if (event_group == NULL || xSpeekSemphore == NULL)
     {
         ESP_LOGW("INIT", "Failed to create event group or queue");
-        return ;
+        return false;
     }
 
     lcd_init();
@@ -65,7 +65,7 @@ void system_init(void)
     if (err != ESP_OK)
     {
         ESP_LOGE("INIT", "WiFi connection timeout");
-        return;
+        return false;
     }
     
     ESP_ERROR_CHECK(wakenet_init());
@@ -77,7 +77,9 @@ void system_init(void)
     lcd_show_string(1, 1, "weather assist",
                     GREEN, BLACK);
     
-    lcd_set_font_size(36);
+    lcd_set_font_size(24);
+
+    return true;
 }
 
 // 按键控制任务启动
@@ -150,8 +152,9 @@ void waked_task(void *arg)
 
 static void voice_status_display(const char *status)
 {
-    lcd_fill(0, 80, 239, 150, BLACK);
-    lcd_show_text(0, 80, status, GREEN, BLACK);
+    lcd_fill(0,80,239,239,BLACK);
+    lcd_set_font_size(32);
+    lcd_show_text(0, 80, status, WHITE, BLACK);
 }
 
 void audio_record_task(void *arg)
@@ -172,8 +175,10 @@ void audio_record_task(void *arg)
         ESP_LOGI("record", "收到唤醒通知，等待按键确认");
 
         lcd_clear(BLACK);
-        lcd_show_text(0, 80, "小智已唤醒，请按键",
-                      GREEN, BLACK);
+        lcd_set_font_size(24);
+        lcd_fill(0,0,239,20,BLACK);
+        lcd_show_text(0, 10, "请按键开始录音",
+                      WHITE, BLACK);
         
         // 在 PSRAM 中申请最大录音空间
         int16_t *record_buffer = heap_caps_malloc(
@@ -194,15 +199,18 @@ void audio_record_task(void *arg)
         // 连续对话循环
         while(1)
         {
-            lcd_show_text(0, 80, "请按键开始说话",
-                GREEN, BLACK);
+            lcd_set_font_size(24);
+            lcd_fill(0,0,239,20,BLACK);
+            lcd_show_text(0, 10, "请按键开始说话",
+                WHITE, BLACK);
             // 等待按键按下
             xSemaphoreTake(xSpeekSemphore, portMAX_DELAY);
 
             ESP_LOGI("record", "按键确认，开始检测人声");
-
-            lcd_show_text(0, 80, "请开始说话",
-                        GREEN, BLACK);
+                
+            lcd_fill(0,0,239,20,BLACK);
+            lcd_show_text(0, 10, "请开始说话",
+                        WHITE, BLACK);
 
             // 录音
             bool ret = record_begin(record_buffer, &total_samples);
@@ -258,21 +266,28 @@ void audio_record_task(void *arg)
                         {
                             ESP_LOGI("record", "服务器回答: %s", ai_reply);
 
-                            lcd_show_text(0, 50, ai_reply, GREEN, BLACK);
+                            lcd_set_font_size(16);
+                            lcd_fill(0,40,239,239,BLACK);
+                            lcd_show_text(0, 40, ai_reply, GREEN, BLACK);
+
+                            // 播放服务器返回的 TTS 音频
+                            size_t audio_size = 0;
+                            uint8_t *audio = voice_get_response_audio(&audio_size);
+                            if (audio != NULL && audio_size > WAV_HEADER_SIZE)
+                            {
+                                int16_t *pcm = (int16_t *)(audio + WAV_HEADER_SIZE);
+                                size_t samples = (audio_size - WAV_HEADER_SIZE) / sizeof(int16_t);
+                                ESP_LOGI("record", "播放 TTS 音频: %u samples", (unsigned int)samples);
+                                amp_play_pcm(pcm, samples);
+                            }
+                            voice_free_response_audio();
                         }
                         else
                         {
-                            ESP_LOGE("record", "语音请求失败: %s",
-                                    esp_err_to_name(ret));
-
-                            lcd_show_text(0, 80, "请求失败，请重试", GREEN, BLACK);
-                        }
-
-                        if (ret == ESP_OK) {
-                            ESP_LOGI("record", "语音请求成功");
-                        } else {
-                            ESP_LOGE("record", "语音请求失败: %s",
-                                    esp_err_to_name(ret));
+                            lcd_set_font_size(24);
+                            lcd_clear(BLACK);
+                            lcd_show_text(0, 80, "请求失败，请重试", RED, BLACK);
+                            break;
                         }
                     } else {
                         ESP_LOGE("record", "WAV 封装失败");
@@ -282,9 +297,6 @@ void audio_record_task(void *arg)
                     free(wav_buffer);
                 }
 
-                // 暂时保留本地录音回放，方便验证
-                // amp_play_pcm(record_buffer, total_samples);
-
                 ESP_LOGI("record", "录音处理完成");
             }
         }
@@ -293,9 +305,10 @@ void audio_record_task(void *arg)
 
         xEventGroupSetBits(event_group, AUDIO_RECORD_DONE_BIT);
         ESP_LOGI("record", "录音结束");
-        lcd_fill(0,0,239,40,BLACK);
+        lcd_set_font_size(24);
+        lcd_fill(0,0,239,20,BLACK);
         lcd_show_text(0, 0, "请重新唤醒小智",
-                    GREEN, BLACK);
+                    WHITE, BLACK);
     }
 }
 

@@ -6,8 +6,8 @@
 #include "freertos/event_groups.h"
 #include "stdint.h"
 
-#define DEFAULT_SSID   "esp"
-#define DEFAULT_PWD    "00054188"
+#define DEFAULT_SSID   "dddddddeng"
+#define DEFAULT_PWD    "........"
 
 esp_err_t wifi_init(EventGroupHandle_t g_event_group);
 esp_err_t wifi_wait_connected(uint32_t timeout_ms);

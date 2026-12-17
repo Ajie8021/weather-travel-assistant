@@ -35,8 +35,8 @@
 
 #define AUDIO_MAX_RECORD_TIME_MS    8000    // 单次最大录音时长
 #define AUDIO_WAIT_TIMEOUT_MS       8000    // 等待用户说话超时时间
-#define AUDIO_SILENCE_TIME_MS       800     // 连续静音结束时间
-#define AUDIO_MIN_VOICE_TIME_MS     300     // 最短有效语音时长
+#define AUDIO_SILENCE_TIME_MS       1000     // 连续静音结束时间
+#define AUDIO_MIN_VOICE_TIME_MS     800     // 最短有效语音时长
 
 /* ================== VAD 配置 ==================== */
 

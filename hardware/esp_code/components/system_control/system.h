@@ -2,8 +2,9 @@
 #define _SYSTEM_H_
 
 #define BLE_DATA_MAX_LEN 256
+#include "stdbool.h"
 
-void system_init(void);
+bool system_init(void);
 void key_task(void *arg);
 void waked_task(void *arg);
 void audio_record_task(void *arg);

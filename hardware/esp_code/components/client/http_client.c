@@ -1,12 +1,9 @@
 #include "http_client.h"
 
-#include "cJSON.h"
-#include <strings.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 #include <limits.h>
-#include <string.h>
 #include <strings.h>
 #include "esp_heap_caps.h"
 
@@ -17,10 +14,9 @@
 #include "wav.h"
 
 // 分配 PSRAM 空间保存服务器响应
-#define VOICE_RESPONSE_MAX_SIZE (512 * 1024)
+#define VOICE_RESPONSE_MAX_SIZE (2 * 1024 * 1024)
 
-#define SERVER_URL \
-    "https://weather-travel-assisant-o9c4j.ondigitalocean.app/"
+#define SERVER_URL  "http://192.168.124.49:8080/"
 #define SESSION_ID "esp32s3_user_001"
 #define RESPONSE_SIZE 4096
 
@@ -30,14 +26,15 @@ static const char *TAG = "AI_CLIENT";
 static char response_buffer[RESPONSE_SIZE];
 static int response_len = 0;
 
-#define VOICE_SERVER_URL \
-    "https://weather-travel-assisant-o9c4j.ondigitalocean.app/api/voice/chat"
+#define VOICE_SERVER_URL    "http://192.168.124.49:8080/api/voice/chat"
 
 #define VOICE_BOUNDARY "----ESP32S3VoiceBoundary2026"
 #define VOICE_UPLOAD_CHUNK_SIZE 1024
 static const char *VOICE_TAG = "VOICE_CLIENT";
 
 static char voice_content_type[256] = {0};
+static uint8_t *voice_audio_data = NULL;
+static size_t voice_audio_size = 0;
 
 // HTTP 事件回调
 static esp_err_t http_event_handler(esp_http_client_event_t *evt)
@@ -459,6 +456,27 @@ static esp_err_t parse_voice_response(
             cJSON_Delete(json);
         }
 
+        // 解析 audio
+        if (strstr(part_header, "name=\"audio\"") != NULL)
+        {
+            ESP_LOGI(VOICE_TAG, "发现 audio part: %u bytes",
+                     (unsigned int)body_len);
+            if (body_len > WAV_HEADER_SIZE)
+            {
+                if (voice_audio_data != NULL)
+                {
+                    free(voice_audio_data);
+                }
+                voice_audio_data = malloc(body_len);
+                if (voice_audio_data != NULL)
+                {
+                    memcpy(voice_audio_data, body_start, body_len);
+                    voice_audio_size = body_len;
+                    ESP_LOGI(VOICE_TAG, "audio WAV 已保存");
+                }
+            }
+        }
+
         // 跳到下一段 boundary
         current = next_part + 2;
     }
@@ -519,7 +537,7 @@ esp_err_t ai_send_message(const char *message,
         .timeout_ms = 30000,
 
         // 使用 ESP-IDF 证书包验证 HTTPS 服务器
-        .crt_bundle_attach = esp_crt_bundle_attach
+        // .crt_bundle_attach = esp_crt_bundle_attach
     };
 
     esp_http_client_handle_t client =
@@ -730,6 +748,8 @@ esp_err_t ai_send_voice(
         return ESP_ERR_INVALID_SIZE;
     }
 
+    ESP_LOGI(VOICE_TAG, "实际请求 URL: %s", VOICE_SERVER_URL);
+
     ESP_LOGI(VOICE_TAG, "开始上传 WAV");
     ESP_LOGI(VOICE_TAG, "WAV size: %u bytes",
              (unsigned int)wav_size);
@@ -776,7 +796,7 @@ esp_err_t ai_send_voice(
         .method = HTTP_METHOD_POST,
         .event_handler = voice_http_event_handler,
         .timeout_ms = 90000,
-        .crt_bundle_attach = esp_crt_bundle_attach
+        // .crt_bundle_attach = esp_crt_bundle_attach
     };
 
     esp_http_client_handle_t client =
@@ -901,12 +921,12 @@ esp_err_t ai_send_voice(
 
     // 7. 分配响应缓冲区
     // 多分配一个字节，方便后续字符串处理
-    uint8_t *response_buffer = heap_caps_malloc(
+    uint8_t *response_buf = heap_caps_malloc(
         VOICE_RESPONSE_MAX_SIZE + 1,
         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
     );
 
-    if (response_buffer == NULL)
+    if (response_buf == NULL)
     {
         ESP_LOGE(VOICE_TAG, "响应缓冲区分配失败");
         err = ESP_ERR_NO_MEM;
@@ -924,7 +944,7 @@ esp_err_t ai_send_voice(
 
         int read_len = esp_http_client_read(
             client,
-            (char *)response_buffer + response_len,
+            (char *)response_buf + response_len,
             (int)remaining
         );
 
@@ -961,13 +981,13 @@ esp_err_t ai_send_voice(
     else if (err == ESP_OK)
     {
         // 9. 解析 multipart 响应
-        response_buffer[response_len] = '\0';
+        response_buf[response_len] = '\0';
 
         ESP_LOGI(VOICE_TAG, "Content-Type: %s",
                  voice_content_type);
 
         err = parse_voice_response(
-            response_buffer,
+            response_buf,
             response_len,
             voice_content_type,
             reply,
@@ -975,7 +995,7 @@ esp_err_t ai_send_voice(
         );
     }
 
-    heap_caps_free(response_buffer);
+    heap_caps_free(response_buf);
 
     if (err == ESP_OK)
     {
@@ -994,4 +1014,25 @@ cleanup:
     esp_http_client_cleanup(client);
 
     return err;
+}
+
+uint8_t *voice_get_response_audio(size_t *size)
+{
+    if (voice_audio_data == NULL || voice_audio_size == 0)
+    {
+        if (size != NULL) *size = 0;
+        return NULL;
+    }
+    if (size != NULL) *size = voice_audio_size;
+    return voice_audio_data;
+}
+
+void voice_free_response_audio(void)
+{
+    if (voice_audio_data != NULL)
+    {
+        free(voice_audio_data);
+        voice_audio_data = NULL;
+    }
+    voice_audio_size = 0;
 }
