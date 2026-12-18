@@ -7,17 +7,21 @@ import com.example.wea_trav_assistant.dto.CityData;
 import com.example.wea_trav_assistant.dto.TravelPlan;
 import com.example.wea_trav_assistant.dto.TravelRequest;
 import com.example.wea_trav_assistant.dto.WeatherData;
+import com.example.wea_trav_assistant.dto.TransportMode;
 import com.example.wea_trav_assistant.exception.WeatherException;
 import com.example.wea_trav_assistant.service.ChatSessionStore.Session;
 import tools.jackson.databind.ObjectMapper;
 import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Service;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.web.client.RestClient;
 
 import java.time.LocalDate;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -31,6 +35,8 @@ public class AgentService {
             用户只给城市名时，先调用 search_city。若返回多个候选，列出候选并等待用户明确选择，不能自行选首项。
             对日期使用 ISO 日期格式，日期表示目的地当地日期；相对日期以当前日期为准。工具报错时如实说明，不伪造结果。
             生成行程时优先使用当前会话已确认的城市、日期和偏好。用户只修改一个条件时继承其他条件。
+            推荐景点时必须先调用 search_attractions；规划交通时必须先取得两个真实 POI ID 再调用 plan_transport。
+            不得编造景点、地址、评分、营业时间、距离、票价或路线时长。
             缺失天气字段必须说明数据不足，不能用 0 或晴天代替。只根据工具返回的结构化结果展示天气卡片和计划。
             回复使用简洁中文。工具状态由实际调用结果决定。
             """;
@@ -39,24 +45,37 @@ public class AgentService {
     private final ChatSessionStore sessions;
     private final WeatherService weatherService;
     private final TravelPlanService planService;
+    private final PoiService poiService;
+    private final RouteService routeService;
     private final McpToolClient mcpClient;
     private final ObjectMapper mapper;
     private final RestClient llmClient;
     private volatile Set<String> remoteToolNames = Set.of();
 
+    @Autowired
     public AgentService(AgentProperties properties, ChatSessionStore sessions,
                         WeatherService weatherService, TravelPlanService planService,
-                        McpToolClient mcpClient, ObjectMapper mapper) {
+                        McpToolClient mcpClient, ObjectMapper mapper,
+                        PoiService poiService, RouteService routeService) {
         this.properties = properties;
         this.sessions = sessions;
         this.weatherService = weatherService;
         this.planService = planService;
+        this.poiService = poiService;
+        this.routeService = routeService;
         this.mcpClient = mcpClient;
         this.mapper = mapper;
         SimpleClientHttpRequestFactory requestFactory = new SimpleClientHttpRequestFactory();
-        requestFactory.setConnectTimeout(5_000);
-        requestFactory.setReadTimeout(45_000);
+        requestFactory.setConnectTimeout(15_000);
+        requestFactory.setReadTimeout(55_000);
         this.llmClient = RestClient.builder().requestFactory(requestFactory).build();
+    }
+
+    /** Kept for focused unit tests created before attraction and route services existed. */
+    public AgentService(AgentProperties properties, ChatSessionStore sessions,
+                        WeatherService weatherService, TravelPlanService planService,
+                        McpToolClient mcpClient, ObjectMapper mapper) {
+        this(properties, sessions, weatherService, planService, mcpClient, mapper, null, null);
     }
 
     public ChatResponse chat(ChatRequest request) {
@@ -67,47 +86,65 @@ public class AgentService {
         }
         Session session = sessions.get(sessionId);
         synchronized (session) {
-        String selectionPrompt = sessions.selectPendingCity(session, request.message());
-        if (selectionPrompt != null) {
-            sessions.addMessage(session, "user", request.message());
-            sessions.addMessage(session, "assistant", selectionPrompt);
-            return response(sessionId, selectionPrompt, "NEEDS_INPUT", List.of(), session);
-        }
-        if (properties.getApiKey() == null || properties.getApiKey().isBlank()) {
-            return new ChatResponse(sessionId,
-                    "智能体模型尚未配置。请在运行环境中设置 OPENAI_API_KEY，并重启服务后再试。",
-                    "FAILED", List.of(), null, null);
-        }
+            String selectionPrompt = sessions.selectPendingCity(session, request.message());
+            if (selectionPrompt != null) {
+                sessions.addMessage(session, "user", request.message());
+                sessions.addMessage(session, "assistant", selectionPrompt);
+                return response(sessionId, selectionPrompt, "NEEDS_INPUT", List.of(), session);
+            }
+            if (properties.getApiKey() == null || properties.getApiKey().isBlank()) {
+                return new ChatResponse(sessionId,
+                        "智能体模型尚未配置。请在运行环境中设置 DASHSCOPE_API_KEY，并重启服务后再试。",
+                        "FAILED", List.of(), null, null);
+            }
 
-        sessions.addMessage(session, "user", request.message());
-        List<ChatResponse.ToolCallResult> calls = new ArrayList<>();
-        try {
-            List<Map<String, Object>> tools = availableTools();
-            String reply = runToolLoop(session, tools, calls);
-            sessions.addMessage(session, "assistant", reply);
-            String status = session.pendingCities().isEmpty() ? "COMPLETED" : "NEEDS_INPUT";
-            return response(sessionId, reply, status, calls, session);
-        } catch (Exception exception) {
-            String message = safeMessage(exception);
-            sessions.addMessage(session, "assistant", message);
-            return response(sessionId, message, "FAILED", calls, session);
-        }
+            sessions.addMessage(session, "user", request.message());
+            List<ChatResponse.ToolCallResult> calls = new ArrayList<>();
+            try {
+                List<Map<String, Object>> tools = availableTools();
+                String reply = runToolLoop(session, tools, calls);
+                sessions.addMessage(session, "assistant", reply);
+                String status = session.pendingCities().isEmpty() ? "COMPLETED" : "NEEDS_INPUT";
+                return response(sessionId, reply, status, calls, session);
+            } catch (Exception exception) {
+                org.slf4j.LoggerFactory.getLogger(AgentService.class)
+                        .error("agent chat failed, sessionId={}", sessionId, exception);
+                String message = safeMessage(exception);
+                sessions.addMessage(session, "assistant", message);
+                return response(sessionId, message, "FAILED", calls, session);
+            }
         }
     }
 
     private String runToolLoop(Session session, List<Map<String, Object>> tools,
                                List<ChatResponse.ToolCallResult> calls) throws Exception {
         List<Map<String, Object>> messages = new ArrayList<>();
+        Set<String> failedToolRequests = new HashSet<>();
         messages.add(Map.of("role", "system", "content", SYSTEM_PROMPT + "\n当前日期：" + LocalDate.now()));
         messages.addAll(session.history());
         for (int round = 0; round < properties.getMaxToolCalls(); round++) {
-            Map<String, Object> response = llmClient.post()
+            // 1. 先接 String，避免非 JSON 响应（octet-stream / SSE / 错误页）直接反序列化失败
+            ResponseEntity<String> raw = llmClient.post()
                     .uri(properties.getBaseUrl().replaceAll("/$", "") + "/chat/completions")
                     .contentType(MediaType.APPLICATION_JSON)
+                    .accept(MediaType.APPLICATION_JSON)          // 明确要 JSON，尽量避开流式
                     .header("Authorization", "Bearer " + properties.getApiKey())
                     .body(Map.of("model", properties.getModel(), "messages", messages,
-                            "tools", tools, "tool_choice", "auto", "temperature", 0.2))
-                    .retrieve().body(Map.class);
+                            "tools", tools, "tool_choice", "auto", "temperature", 0.2,
+                            "stream", false))                     // 显式关闭流式
+                    .retrieve().toEntity(String.class);
+
+            // 2. 记录原始响应，便于线上排查；不打印完整 Key
+            org.slf4j.LoggerFactory.getLogger(AgentService.class).info(
+                    "model response status={}, contentType={}, body={}",
+                    raw.getStatusCode(),
+                    raw.getHeaders().getContentType(),
+                    raw.getBody() == null ? "null"
+                            : raw.getBody().substring(0, Math.min(500, raw.getBody().length())));
+
+            // 3. 手动解析 JSON
+            Map<String, Object> response = mapper.readValue(raw.getBody(), Map.class);
+
             Map<String, Object> assistant = choiceMessage(response);
             Object toolCallsValue = assistant.get("tool_calls");
             if (!(toolCallsValue instanceof List<?> toolCalls) || toolCalls.isEmpty()) {
@@ -142,10 +179,21 @@ public class AgentService {
                     sessions.addRawMessage(session, toolMessage(callId, toolError));
                     long elapsedMs = (System.nanoTime() - startedAt) / 1_000_000;
                     calls.add(new ChatResponse.ToolCallResult(name, "FAILED", safeMessage(error) + "（耗时 " + elapsedMs + " ms）"));
+                    if (!failedToolRequests.add(toolFailureKey(name, arguments))) {
+                        throw new IllegalStateException("工具 " + name + " 对相同参数连续调用失败，已停止重试：" + safeMessage(error));
+                    }
                 }
             }
         }
         return "本次工具调用已达到安全上限，请缩小请求范围后重试。";
+    }
+
+    private String toolFailureKey(String name, Map<String, Object> arguments) {
+        try {
+            return name + ":" + mapper.writeValueAsString(arguments);
+        } catch (Exception ignored) {
+            return name + ":" + arguments;
+        }
     }
 
     private Map<String, Object> choiceMessage(Map<String, Object> response) {
@@ -166,7 +214,8 @@ public class AgentService {
             for (Map<String, Object> tool : mcpClient.listTools()) {
                 String name = String.valueOf(tool.get("name"));
                 if (!(name.equals("search_city") || name.equals("get_weather")
-                        || name.equals("generate_travel_plan"))) continue;
+                        || name.equals("generate_travel_plan") || name.equals("search_attractions")
+                        || name.equals("get_attraction_detail") || name.equals("plan_transport"))) continue;
                 Map<String, Object> function = new LinkedHashMap<>();
                 function.put("name", name);
                 function.put("description", tool.getOrDefault("description", "天气与出行工具"));
@@ -181,6 +230,22 @@ public class AgentService {
                         objectSchema(Map.of("city", stringSchema("城市名"), "date", stringSchema("YYYY-MM-DD"),
                                 "activityPreference", enumSchema(List.of("OUTDOOR", "INDOOR", "FOOD"))),
                                 List.of("city", "date", "activityPreference"))));
+            }
+            if (!remoteToolNames.contains("search_attractions")) {
+                tools.add(functionTool("search_attractions", "在指定城市按偏好搜索高德地图的真实景点，返回真实 POI ID、坐标和来源。",
+                        objectSchema(Map.of("city", stringSchema("城市名"), "keyword", stringSchema("偏好或关键词"),
+                                "limit", numberSchema()), List.of("city", "keyword"))));
+            }
+            if (!remoteToolNames.contains("get_attraction_detail")) {
+                tools.add(functionTool("get_attraction_detail", "根据 search_attractions 返回的真实 POI ID 查询景点详情。",
+                        objectSchema(Map.of("poiId", stringSchema("真实 POI ID")), List.of("poiId"))));
+            }
+            if (!remoteToolNames.contains("plan_transport")) {
+                tools.add(functionTool("plan_transport", "根据两个真实 POI ID 查询高德地图的真实交通距离和时长。",
+                        objectSchema(Map.of("originPoiId", stringSchema("起点 POI ID"),
+                                "destinationPoiId", stringSchema("终点 POI ID"),
+                                "transportPreference", enumSchema(List.of("PUBLIC_TRANSPORT", "DRIVING", "WALKING", "CYCLING"))),
+                                List.of("originPoiId", "destinationPoiId", "transportPreference"))));
             }
             tools.add(functionTool("modify_travel_plan", "仅修改已生成计划的一个时段，保留其他已确认条件。",
                     objectSchema(Map.of("period", enumSchema(List.of("morning", "afternoon", "evening")),
@@ -205,31 +270,38 @@ public class AgentService {
                 functionTool("modify_travel_plan", "仅修改已生成计划的一个时段，保留其他已确认条件。",
                         objectSchema(Map.of("period", enumSchema(List.of("morning", "afternoon", "evening")),
                                 "activityPreference", enumSchema(List.of("OUTDOOR", "INDOOR", "FOOD"))),
-                                List.of("period", "activityPreference")))
+                            List.of("period", "activityPreference"))),
+                functionTool("search_attractions", "在指定城市按偏好搜索高德地图的真实景点，返回真实 POI ID、坐标和来源。",
+                        objectSchema(Map.of("city", stringSchema("城市名"), "keyword", stringSchema("偏好或关键词"),
+                                "limit", numberSchema()), List.of("city", "keyword"))),
+                functionTool("get_attraction_detail", "根据 search_attractions 返回的真实 POI ID 查询景点详情。",
+                        objectSchema(Map.of("poiId", stringSchema("真实 POI ID")), List.of("poiId"))),
+                functionTool("plan_transport", "根据两个真实 POI ID 查询高德地图的真实交通距离和时长。",
+                        objectSchema(Map.of("originPoiId", stringSchema("起点 POI ID"),
+                                "destinationPoiId", stringSchema("终点 POI ID"),
+                                "transportPreference", enumSchema(List.of("PUBLIC_TRANSPORT", "DRIVING", "WALKING", "CYCLING"))),
+                                List.of("originPoiId", "destinationPoiId", "transportPreference")))
         );
     }
 
     private Object executeTool(String name, Map<String, Object> args, Session session) throws Exception {
         if (mcpClient.isConfigured()) {
             if (name.equals("modify_travel_plan")) return modifyPlan(args, session);
-            if (!List.of("search_city", "get_weather", "generate_travel_plan").contains(name)) {
+            if (!List.of("search_city", "get_weather", "generate_travel_plan", "search_attractions",
+                    "get_attraction_detail", "plan_transport").contains(name)) {
                 throw new IllegalArgumentException("该工具不在允许列表中");
             }
             if (name.equals("generate_travel_plan") && !remoteToolNames.contains(name)) {
                 return generatePlan(args, session);
             }
+            if (name.equals("search_attractions") && !remoteToolNames.contains(name)) return searchAttractions(args);
+            if (name.equals("get_attraction_detail") && !remoteToolNames.contains(name)) return attractionDetail(args);
+            if (name.equals("plan_transport") && !remoteToolNames.contains(name)) return planTransport(args);
             if (name.equals("get_weather")) confirmedLocation(args, session);
-            if (name.equals("search_city")) {
-                session.lastPlan(null);
-                session.lastWeather(null);
-                session.confirmedCity(null);
-                session.pendingCities(List.of());
-            }
-            if (name.equals("generate_travel_plan") && remoteToolNames.contains(name)) {
-                session.lastPlan(null);
-                session.lastWeather(null);
-            }
             if (name.equals("generate_travel_plan")) {
+                if (!session.pendingCities().isEmpty()) {
+                    throw new IllegalArgumentException("地点尚未确认，请先让用户选择候选城市");
+                }
                 CityData confirmed = session.confirmedCity();
                 String requestedCity = optionalString(args.get("city"));
                 if (confirmed == null || (requestedCity != null && !requestedCity.equalsIgnoreCase(confirmed.name()))) {
@@ -275,26 +347,44 @@ public class AgentService {
             case "get_weather" -> getWeather(args, session);
             case "generate_travel_plan" -> generatePlan(args, session);
             case "modify_travel_plan" -> modifyPlan(args, session);
+            case "search_attractions" -> searchAttractions(args);
+            case "get_attraction_detail" -> attractionDetail(args);
+            case "plan_transport" -> planTransport(args);
             default -> throw new IllegalArgumentException("该工具不在允许列表中");
         };
     }
 
+    private Object searchAttractions(Map<String, Object> args) {
+        if (poiService == null) throw new IllegalStateException("景点服务尚未就绪");
+        int limit = args.get("limit") instanceof Number number ? number.intValue() : 5;
+        return poiService.searchAttractions(requiredString(args.get("city"), "请提供城市名称"),
+                requiredString(args.get("keyword"), "请提供景点偏好"), limit);
+    }
+
+    private Object attractionDetail(Map<String, Object> args) {
+        if (poiService == null) throw new IllegalStateException("景点服务尚未就绪");
+        return poiService.getAttractionDetail(requiredString(args.get("poiId"), "请提供真实 POI ID"));
+    }
+
+    private Object planTransport(Map<String, Object> args) {
+        if (routeService == null) throw new IllegalStateException("交通服务尚未就绪");
+        TransportMode mode;
+        try { mode = TransportMode.valueOf(requiredString(args.get("transportPreference"), "请指定交通方式")); }
+        catch (IllegalArgumentException exception) { throw new IllegalArgumentException("交通方式必须为 PUBLIC_TRANSPORT、DRIVING、WALKING 或 CYCLING"); }
+        return routeService.planRoutes(requiredString(args.get("originPoiId"), "请提供起点 POI ID"),
+                requiredString(args.get("destinationPoiId"), "请提供终点 POI ID"), List.of(mode));
+    }
+
     private Object searchCity(Map<String, Object> args, Session session) {
         String city = requiredString(args.get("city"), "请提供城市名称");
-        session.lastPlan(null);
-        session.lastWeather(null);
-        session.confirmedCity(null);
-        session.pendingCities(List.of());
         List<CityData> candidates = weatherService.searchCityCandidates(city);
         if (candidates.isEmpty()) return Map.of("status", "NOT_FOUND", "message", "没有找到该城市，请补充地区或国家");
         if (candidates.size() == 1) {
             CityData confirmed = candidates.getFirst();
-            session.confirmedCity(confirmed);
-            session.pendingCities(List.of());
+            session.confirmCity(confirmed);
             return Map.of("status", "CONFIRMED", "location", confirmed);
         }
         session.pendingCities(candidates);
-        session.confirmedCity(null);
         List<Map<String, Object>> summaries = candidates.stream().map(c -> Map.<String, Object>of(
                 "name", c.name(), "adminArea", c.adminArea() == null ? "" : c.adminArea(),
                 "country", c.country() == null ? "" : c.country())).toList();
@@ -351,27 +441,38 @@ public class AgentService {
             session.lastWeather(weather);
         }
         if (weather == null) throw new IllegalArgumentException("当前会话缺少可验证的天气数据，请先重新生成计划");
+
         String period = requiredString(args.get("period"), "请指定要修改的时段");
-        String preference = requiredString(args.get("activityPreference"), "请指定修改偏好").toUpperCase(java.util.Locale.ROOT);
-        if (!List.of("OUTDOOR", "INDOOR", "FOOD").contains(preference)) {
-            throw new IllegalArgumentException("修改偏好需为 OUTDOOR、INDOOR 或 FOOD");
-        }
+        String preference = requiredString(
+                args.get("activityPreference"), "请指定修改偏好")
+                .toUpperCase(java.util.Locale.ROOT);
+
+        // 检查当前会话是否保留了原始计划条件。
         TravelRequest original = session.lastRequest();
-        if (original == null) throw new IllegalArgumentException("当前会话缺少计划条件，请先重新生成计划");
-        TravelRequest updatedRequest = new TravelRequest(plan.getCity(), LocalDate.parse(plan.getDate()), preference);
-        TravelPlan regenerated = planService.generatePlan(updatedRequest, weather);
-        String activity;
-        switch (period.toLowerCase()) {
-            case "morning" -> { activity = regenerated.getMorningActivity(); plan.setMorningActivity(activity); }
-            case "afternoon" -> { activity = regenerated.getAfternoonActivity(); plan.setAfternoonActivity(activity); }
-            case "evening" -> { activity = regenerated.getEveningActivity(); plan.setEveningActivity(activity); }
-            default -> throw new IllegalArgumentException("时段需为 morning、afternoon 或 evening");
+        if (original == null) {
+            throw new IllegalArgumentException(
+                    "当前会话缺少计划条件，请先重新生成计划");
         }
-        session.lastPlan(plan);
-        return Map.of("travelPlan", plan, "updatedPeriod", period);
+
+        // 委托 B 的业务服务完成局部修改。
+        // AgentService 不再自行生成新计划、复制时段字段。
+        TravelPlan updatedPlan = planService.modifyPlanForPeriod(
+                plan, weather, period, preference);
+
+        // 只有业务方法成功返回后，才更新会话中的计划。
+        // 失败时不覆盖已有计划。
+        session.lastPlan(updatedPlan);
+
+        return Map.of(
+                "travelPlan", updatedPlan,
+                "updatedPeriod", period
+        );
     }
 
     private CityData confirmedLocation(Map<String, Object> args, Session session) {
+        if (!session.pendingCities().isEmpty()) {
+            throw new IllegalArgumentException("地点尚未确认，请先让用户选择候选城市");
+        }
         CityData confirmed = session.confirmedCity();
         if (confirmed == null) throw new IllegalArgumentException("地点尚未确认，请先调用 search_city 并让用户选择候选");
         Object location = args.get("location");
@@ -455,8 +556,7 @@ public class AgentService {
             Object location = map.get("location");
             if (location instanceof Map<?, ?> cityMap) {
                 CityData city = cityFromMap(cityMap);
-                session.confirmedCity(city);
-                session.pendingCities(List.of());
+                session.confirmCity(city);
                 return;
             }
             if (map.get("candidates") != null) candidatesValue = map.get("candidates");
@@ -465,11 +565,9 @@ public class AgentService {
             List<CityData> candidates = list.stream().filter(Map.class::isInstance)
                     .map(Map.class::cast).map(this::cityFromMap).toList();
             if (candidates.size() == 1) {
-                session.confirmedCity(candidates.getFirst());
-                session.pendingCities(List.of());
+                session.confirmCity(candidates.getFirst());
             }
             else if (!candidates.isEmpty()) {
-                session.confirmedCity(null);
                 session.pendingCities(candidates);
             }
         }
@@ -539,7 +637,14 @@ public class AgentService {
         if (exception instanceof WeatherException weatherException) return weatherException.getMessage();
         String message = exception.getMessage();
         if (message == null || message.isBlank()) return "智能体服务暂时不可用，请稍后重试。";
-        if (message.contains("401") || message.contains("403")) return "模型鉴权失败，请检查 OPENAI_API_KEY 配置。";
+        if (message.contains("401") || message.contains("403")) return "模型鉴权失败，请检查 DASHSCOPE_API_KEY 配置。";
+        // 技术性异常统一转为用户可读提示，原始堆栈只进日志
+        if (message.contains("Error while extracting response")
+                || message.contains("application/octet-stream")
+                || message.contains("Could not extract")
+                || message.contains("Unrecognized token")) {
+            return "模型返回格式异常，请稍后重试；若持续出现，请联系管理员检查模型服务配置。";
+        }
         if (message.length() > 240) return "天气或模型服务暂时不可用，请稍后重试。";
         return message;
     }

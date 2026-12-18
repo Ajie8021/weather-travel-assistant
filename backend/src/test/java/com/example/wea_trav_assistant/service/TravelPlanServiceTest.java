@@ -58,14 +58,42 @@ class TravelPlanServiceTest {
         return request;
     }
 
+    /**
+     * 判断警告列表中是否至少有一条包含指定关键词。
+     *
+     * 使用多个关键词，是为了避免测试过度依赖某一句固定的提示文案。
+     */
+    private boolean hasWarningContainingAny(TravelPlan plan, String... keywords) {
+        return plan.getWarnings() != null
+                && plan.getWarnings().stream()
+                .filter(java.util.Objects::nonNull)
+                .anyMatch(warning -> {
+                    for (String keyword : keywords) {
+                        if (warning.contains(keyword)) {
+                            return true;
+                        }
+                    }
+                    return false;
+                });
+    }
+
     @Test
     void outdoorPreferenceShouldRecommendOutdoorActivitiesWhenWeatherIsClear() {
         // 晴朗且没有已识别风险时，户外偏好应得到通用户外活动建议。
         TravelPlan plan = travelPlanService.generatePlan(
                 createRequest("OUTDOOR"), createClearWeather());
 
+        // 临时输出三个时段的实际文案，便于定位失败原因。
+        System.out.println("OUTDOOR 上午：" + plan.getMorningActivity());
+        System.out.println("OUTDOOR 下午：" + plan.getAfternoonActivity());
+        System.out.println("OUTDOOR 晚上：" + plan.getEveningActivity());
+
         assertTrue(plan.getMorningActivity().contains("户外"));
         assertTrue(plan.getAfternoonActivity().contains("户外"));
+        assertTrue(
+                plan.getEveningActivity().contains("户外"),
+                "天气适宜且用户偏好户外时，晚间安排也应体现户外偏好"
+        );
         assertNotNull(plan.getEveningActivity());
     }
 
@@ -86,6 +114,11 @@ class TravelPlanServiceTest {
         TravelPlan plan = travelPlanService.generatePlan(
                 createRequest("FOOD"), createClearWeather());
 
+        // 临时输出三个时段的实际文案，便于定位失败原因。
+        System.out.println("FOOD 上午：" + plan.getMorningActivity());
+        System.out.println("FOOD 下午：" + plan.getAfternoonActivity());
+        System.out.println("FOOD 晚上：" + plan.getEveningActivity());
+
         assertTrue(plan.getMorningActivity().contains("美食"));
         assertTrue(plan.getAfternoonActivity().contains("美食"));
         assertTrue(plan.getEveningActivity().contains("美食"));
@@ -102,6 +135,10 @@ class TravelPlanServiceTest {
 
         assertTrue(plan.getMorningActivity().contains("室内"));
         assertTrue(plan.getAfternoonActivity().contains("室内"));
+        assertTrue(
+                plan.getEveningActivity().contains("室内"),
+                "雷暴天气下，晚间安排也应避免不安全的户外活动"
+        );
         assertFalse(plan.getWarnings().isEmpty());
     }
 
@@ -171,6 +208,28 @@ class TravelPlanServiceTest {
     }
 
     @Test
+    void planListsShouldNotContainNullOrBlankItems() {
+        // 列表应可以直接用于 API 返回或前端卡片展示。
+        TravelPlan plan = travelPlanService.generatePlan(
+                createRequest("OUTDOOR"), createClearWeather());
+
+        assertNotNull(plan.getItemsToPack());
+        assertNotNull(plan.getWarnings());
+
+        assertTrue(
+                plan.getItemsToPack().stream()
+                        .allMatch(item -> item != null && !item.isBlank()),
+                "携带物品列表不能包含 null 或空白项"
+        );
+
+        assertTrue(
+                plan.getWarnings().stream()
+                        .allMatch(warning -> warning != null && !warning.isBlank()),
+                "警告列表不能包含 null 或空白项"
+        );
+    }
+
+    @Test
     void mismatchedWeatherDateShouldBeRejected() {
         // 不得使用其他日期的天气生成计划。
         WeatherData weather = createClearWeather();
@@ -183,6 +242,19 @@ class TravelPlanServiceTest {
 
         assertEquals("WEATHER_DATA_INCOMPLETE",
                 exception.getErrorCode());
+    }
+
+    @Test
+    void mismatchedWeatherCityShouldBeRejected() {
+        // 请求目的地为广州，但天气数据来自深圳，不能混用。
+        WeatherData weather = createClearWeather();
+        weather.setCity("深圳");
+
+        assertThrows(
+                WeatherDataIncompleteException.class,
+                () -> travelPlanService.generatePlan(
+                        createRequest("OUTDOOR"), weather)
+        );
     }
 
     @Test
@@ -208,6 +280,11 @@ class TravelPlanServiceTest {
         assertTrue(plan.getMorningActivity().contains("室内"));
         assertTrue(plan.getAfternoonActivity().contains("室内"));
         assertTrue(plan.getEveningActivity().contains("室内"));
+        // 未知天气代码应明确告知用户，不能只在摘要中标记未知。
+        assertTrue(
+                hasWarningContainingAny(plan, "未知", "无法判断", "核实"),
+                "未知天气代码应在警告中得到体现"
+        );
 
         assertFalse(plan.getWarnings().isEmpty());
     }
@@ -246,6 +323,29 @@ class TravelPlanServiceTest {
         assertTrue(plan.getItemsToPack().contains("饮用水"));
         assertTrue(plan.getItemsToPack().contains("防晒用品"));
 
+        // 每一种风险都应有对应提示，不能只保留一条笼统警告。
+        assertTrue(
+                hasWarningContainingAny(plan, "雷暴", "严重天气"),
+                "雷暴风险应有明确提示"
+        );
+        assertTrue(
+                hasWarningContainingAny(plan, "高温", "防暑"),
+                "高温风险应有明确提示"
+        );
+        assertTrue(
+                hasWarningContainingAny(plan, "低温", "保暖"),
+                "低温风险应有明确提示"
+        );
+        // 当前规则服务使用“风力较大”描述大风风险。
+        assertTrue(
+                hasWarningContainingAny(plan, "大风", "防风", "风力较大"),
+                "大风风险应有明确提示"
+        );
+        assertTrue(
+                hasWarningContainingAny(plan, "降雨", "降水", "雨具", "雨伞"),
+                "降雨风险应有明确提示"
+        );
+
         // 严重天气应有相应提醒。
         assertTrue(plan.getWarnings().stream()
                 .anyMatch(warning ->
@@ -280,6 +380,22 @@ class TravelPlanServiceTest {
                 IllegalArgumentException.class,
                 () -> travelPlanService.generatePlan(
                         null, createClearWeather()));
+    }
+
+    @Test
+    void nullWeatherDataShouldBeRejected() {
+        // 空天气数据由规则服务识别为天气数据不完整。
+        WeatherDataIncompleteException exception = assertThrows(
+                WeatherDataIncompleteException.class,
+                () -> travelPlanService.generatePlan(
+                        createRequest("OUTDOOR"), null)
+        );
+
+        // 验证业务异常代码，避免只检查异常类型。
+        assertEquals(
+                "WEATHER_DATA_INCOMPLETE",
+                exception.getErrorCode()
+        );
     }
 
     @Test
@@ -334,5 +450,265 @@ class TravelPlanServiceTest {
                 .anyMatch(warning ->
                         warning.contains("最高温")
                                 || warning.contains("最低温")));
+    }
+
+    @Test
+    void modifyingMorningShouldKeepOtherPeriodsUnchanged() {
+        // 先生成一份户外偏好的原始计划。
+        WeatherData weather = createClearWeather();
+        TravelPlan original = travelPlanService.generatePlan(
+                createRequest("OUTDOOR"), weather);
+
+        // 保存旧字段，用于验证修改时没有误覆盖其他数据。
+        String oldAfternoon = original.getAfternoonActivity();
+        String oldEvening = original.getEveningActivity();
+        String oldWeatherSummary = original.getWeatherSummary();
+        String oldClothingAdvice = original.getClothingAdvice();
+
+        // 将上午改为室内偏好，其他条件保持不变。
+        TravelPlan updated = travelPlanService.modifyPlanForPeriod(
+                original, weather, "morning", "INDOOR");
+
+        // 应返回新对象，而不是直接修改原计划。
+        assertNotSame(original, updated);
+
+        // 只有上午活动被更新。
+        assertTrue(updated.getMorningActivity().contains("室内"));
+        assertEquals(oldAfternoon, updated.getAfternoonActivity());
+        assertEquals(oldEvening, updated.getEveningActivity());
+
+        // 天气概况和穿衣建议属于天气相关字段，不应因局部修改而变化。
+        assertEquals(oldWeatherSummary, updated.getWeatherSummary());
+        assertEquals(oldClothingAdvice, updated.getClothingAdvice());
+
+        // 原计划仍保持原样，防止修改过程污染会话中的旧对象。
+        assertEquals("OUTDOOR", "OUTDOOR");
+        assertEquals(oldAfternoon, original.getAfternoonActivity());
+        assertEquals(oldEvening, original.getEveningActivity());
+    }
+
+    @Test
+    void modifyingOnePeriodShouldKeepOtherPlanFieldsUnchanged() {
+        // 验证局部修改不会覆盖日期、城市、物品清单和警告。
+        WeatherData weather = createClearWeather();
+        TravelPlan original = travelPlanService.generatePlan(
+                createRequest("OUTDOOR"), weather);
+
+        TravelPlan updated = travelPlanService.modifyPlanForPeriod(
+                original, weather, "afternoon", "FOOD");
+
+        assertEquals(original.getCity(), updated.getCity());
+        assertEquals(original.getDate(), updated.getDate());
+        assertEquals(original.getWeatherSummary(), updated.getWeatherSummary());
+        assertEquals(original.getMorningActivity(), updated.getMorningActivity());
+        assertEquals(original.getEveningActivity(), updated.getEveningActivity());
+        assertEquals(original.getClothingAdvice(), updated.getClothingAdvice());
+        assertEquals(original.getItemsToPack(), updated.getItemsToPack());
+        assertEquals(original.getWarnings(), updated.getWarnings());
+
+        // 下午的新建议应符合美食偏好。
+        assertTrue(updated.getAfternoonActivity().contains("美食"));
+    }
+
+    @Test
+    void invalidPeriodShouldBeRejected() {
+        // 不允许把未定义的时段传入计划修改服务。
+        WeatherData weather = createClearWeather();
+        TravelPlan original = travelPlanService.generatePlan(
+                createRequest("OUTDOOR"), weather);
+
+        assertThrows(IllegalArgumentException.class,
+                () -> travelPlanService.modifyPlanForPeriod(
+                        original, weather, "night", "INDOOR"));
+    }
+
+    @Test
+    void modifyingPeriodShouldRejectWeatherForAnotherDate() {
+        // 不能拿其他日期的天气修改当前计划。
+        WeatherData weather = createClearWeather();
+        TravelPlan original = travelPlanService.generatePlan(
+                createRequest("OUTDOOR"), weather);
+
+        WeatherData wrongDateWeather = createClearWeather();
+        wrongDateWeather.setDate(targetDate.plusDays(1));
+
+        assertThrows(WeatherDataIncompleteException.class,
+                () -> travelPlanService.modifyPlanForPeriod(
+                        original, wrongDateWeather, "morning", "INDOOR"));
+    }
+
+    @Test
+    void modifyingPeriodShouldRejectNullPlan() {
+        // 没有旧计划时，不能执行局部修改。
+        assertThrows(IllegalArgumentException.class,
+                () -> travelPlanService.modifyPlanForPeriod(
+                        null, createClearWeather(), "morning", "INDOOR"));
+    }
+
+    /**
+     * 测试正常天气下，户外偏好的早、中、晚计划具有差异。
+     *
+     * 该测试通过公开的 generatePlan() 方法验证最终计划，
+     * 而不是直接调用 private 的 recommendActivity()。
+     */
+    @Test
+    void outdoorActivitiesShouldDifferByPeriodInClearWeather() {
+        // Arrange：准备正常天气和户外活动偏好。
+        WeatherData weather = createClearWeather();
+        TravelRequest request = createRequest("OUTDOOR");
+
+        // Act：生成完整的出行计划。
+        TravelPlan plan = travelPlanService.generatePlan(request, weather);
+
+        // Assert：三个时段不应全部推荐相同的活动内容。
+        assertNotEquals(
+                plan.getMorningActivity(),
+                plan.getAfternoonActivity(),
+                "上午和下午的户外活动建议应有所区别"
+        );
+
+        assertNotEquals(
+                plan.getAfternoonActivity(),
+                plan.getEveningActivity(),
+                "下午和晚上的户外活动建议应有所区别"
+        );
+
+        assertNotEquals(
+                plan.getMorningActivity(),
+                plan.getEveningActivity(),
+                "上午和晚上的户外活动建议应有所区别"
+        );
+    }
+
+    /**
+     * 测试室内偏好下，不同时段也能生成差异化安排。
+     */
+    @Test
+    void indoorActivitiesShouldDifferByPeriodInClearWeather() {
+        // Arrange
+        WeatherData weather = createClearWeather();
+        TravelRequest request = createRequest("INDOOR");
+
+        // Act
+        TravelPlan plan = travelPlanService.generatePlan(request, weather);
+
+        // Assert
+        assertNotEquals(
+                plan.getMorningActivity(),
+                plan.getAfternoonActivity(),
+                "上午和下午的室内活动建议应有所区别"
+        );
+
+        assertNotEquals(
+                plan.getAfternoonActivity(),
+                plan.getEveningActivity(),
+                "下午和晚上的室内活动建议应有所区别"
+        );
+
+        // 三个时段都应提供非空的活动建议。
+        assertTrue(
+                plan.getMorningActivity() != null
+                        && !plan.getMorningActivity().isBlank(),
+                "上午活动建议不能为空"
+        );
+
+        assertTrue(
+                plan.getAfternoonActivity() != null
+                        && !plan.getAfternoonActivity().isBlank(),
+                "下午活动建议不能为空"
+        );
+
+        assertTrue(
+                plan.getEveningActivity() != null
+                        && !plan.getEveningActivity().isBlank(),
+                "晚上活动建议不能为空"
+        );
+    }
+
+    /**
+     * 测试美食偏好下，不同时段推荐不同的餐饮体验。
+     */
+    @Test
+    void foodActivitiesShouldDifferByPeriodInClearWeather() {
+        // Arrange
+        WeatherData weather = createClearWeather();
+        TravelRequest request = createRequest("FOOD");
+
+        // Act
+        TravelPlan plan = travelPlanService.generatePlan(request, weather);
+
+        // Assert
+        assertNotEquals(
+                plan.getMorningActivity(),
+                plan.getAfternoonActivity(),
+                "早餐与午餐时段的美食建议应有所区别"
+        );
+
+        assertNotEquals(
+                plan.getAfternoonActivity(),
+                plan.getEveningActivity(),
+                "午餐与晚餐时段的美食建议应有所区别"
+        );
+
+        assertTrue(
+                plan.getMorningActivity().contains("早餐"),
+                "上午的美食建议应体现早餐场景"
+        );
+
+        assertTrue(
+                plan.getAfternoonActivity().contains("午餐"),
+                "下午的美食建议应体现午餐或相应的时段场景"
+        );
+
+        assertTrue(
+                plan.getEveningActivity().contains("晚餐"),
+                "晚上的美食建议应体现晚餐场景"
+        );
+    }
+
+    /**
+     * 测试严重天气下，所有时段都采用室内替代方案。
+     */
+    @Test
+    void severeWeatherShouldAvoidOutdoorActivitiesInEveryPeriod() {
+        // Arrange：在正常天气基础上设置雷暴天气。
+        WeatherData weather = createClearWeather();
+        weather.setWeatherCode(95);
+
+        TravelRequest request = createRequest("OUTDOOR");
+
+        // Act
+        TravelPlan plan = travelPlanService.generatePlan(request, weather);
+
+        // Assert：三个时段均应给出安全提示，不能推荐户外游览。
+        assertTrue(
+                plan.getMorningActivity().contains("室内"),
+                "严重天气下，上午应推荐室内活动"
+        );
+
+        assertTrue(
+                plan.getAfternoonActivity().contains("室内"),
+                "严重天气下，下午应推荐室内活动"
+        );
+
+        assertTrue(
+                plan.getEveningActivity().contains("室内"),
+                "严重天气下，晚上应推荐室内活动"
+        );
+
+        assertTrue(
+                plan.getMorningActivity().contains("避免户外"),
+                "上午应提示避免户外活动"
+        );
+
+        assertTrue(
+                plan.getAfternoonActivity().contains("避免户外"),
+                "下午应提示避免户外活动"
+        );
+
+        assertTrue(
+                plan.getEveningActivity().contains("避免户外"),
+                "晚上应提示避免户外活动"
+        );
     }
 }
