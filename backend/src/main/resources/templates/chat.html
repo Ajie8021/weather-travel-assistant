@@ -20,7 +20,11 @@
       <p>可以查天气、生成单日计划，也可以继续告诉我想修改哪一段。</p>
     </section>
     <section class="chat-shell" aria-label="智能出行对话">
-      <div class="chat-toolbar"><span><i class="online-dot"></i>天气与出行助手</span><span id="agent-status">等待你的消息</span></div>
+      <div class="chat-toolbar">
+        <span><i class="online-dot"></i>天气与出行助手</span>
+        <div class="toolbar-actions"><span id="agent-status" role="status">等待你的消息</span><button id="new-session" type="button">新会话</button></div>
+      </div>
+      <div class="flow-guide" aria-label="核心使用流程"><span>1 查天气</span><i>→</i><span>2 生成行程</span><i>→</i><span>3 风险确认</span><i>→</i><span>4 局部调整</span></div>
       <div id="chat-messages" class="chat-messages" aria-live="polite">
         <article class="message assistant-message"><span class="message-avatar">W</span><div class="message-body"><p>你好！你可以说“查一下明天广州的天气”，或“帮我安排明天广州一日游，偏好美食”。</p></div></article>
       </div>
